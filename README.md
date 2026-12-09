@@ -30,6 +30,21 @@ not in the environment of every program your shell starts. The hook
 ignores the file if anyone but you can read or write it, or if it is a
 link.
 
+**On Windows**, in PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\tuff" | Out-Null
+Set-Content -NoNewline "$env:USERPROFILE\.config\tuff\token" 'tok_…'
+```
+
+Use `Set-Content` as above: `>` and `Out-File` in Windows PowerShell write
+UTF-16, which the plugin can't read.
+
+Windows has no `chmod 600`. Your profile folder is already closed to other
+accounts, so the plugin reads the file there as long as it is a plain file,
+not a link, and `.config` is a folder in your profile rather than a link to
+another drive or a shared folder.
+
 The token goes to usetuff.com and nowhere else. For a Tuff server of your
 own, write its address beside the token, and set `TUFF_SERVER` to the same
 address (below):
@@ -37,6 +52,8 @@ address (below):
 ```sh
 rm -f ~/.config/tuff/server && (umask 077 && printf '%s' 'https://tuff.example.com' > ~/.config/tuff/server)
 ```
+
+On Windows: `Set-Content -NoNewline "$env:USERPROFILE\.config\tuff\server" 'https://tuff.example.com'`.
 
 The plugin sends the token only to the server in that file, whatever
 `TUFF_SERVER` says, because a project's own Claude Code settings can set
@@ -50,7 +67,9 @@ every program your shell starts can read it there:
 export TUFF_AGENT_TOKEN=tok_…
 ```
 
-`TUFF_AGENT_TOKEN` works for Claude Code too, where the file is not.
+For Claude Code, use the file. The plugin's hooks read `TUFF_AGENT_TOKEN`
+too, but Claude Code may not pass it to the plugin's MCP server, which then
+shows "Needs authentication".
 Your own Tuff server, if you run one: `export TUFF_SERVER=https://tuff.example.com`,
 with the same address in `~/.config/tuff/server`.
 
@@ -97,6 +116,28 @@ mkdir -p ~/.config/tuff && echo '{ "send_steps": true }' > ~/.config/tuff/hooks.
 
 Off, the plugin still gives the agent Tuff's server and the Stop, and
 still tells Tuff which task the session is on and the tokens it used.
+
+## Putting a file into Tuff
+
+A screenshot or a build in the folder the agent works in goes straight to
+Tuff, never through the conversation:
+
+```sh
+node "<path to the plugin's hook.mjs>" --upload shot.png --task ACM-12
+```
+
+`--project <id>` in place of `--task`, `--doc <id>` to put it in a
+document, `--folder <id>` for a folder, `--name` for another name. It
+prints the file's id, to pass in `attachments` or write as
+`![name](file:<id>)`. The agent is told the exact command when a session
+starts. It takes only a file inside the folder it runs in, judged by
+where any link on the way leads, and not when that folder is your home
+folder. It sends only with the token in `~/.config/tuff/token` (never one
+from the environment), only to the server in `~/.config/tuff/server`
+(usetuff.com when there is none), and only a regular file of at most
+50 MB: not a link, nothing in `~/.config/tuff`.
+In Codex's sandbox, where a command has no network, the agent uses
+`upload_file` instead.
 
 ## Wiring the hooks by hand
 

@@ -2,6 +2,7 @@
 // Built by agent-plugin/build.mjs from the runner's runner/src/hook.js and the modules it imports.
 // Do not edit: change the runner and build again (node agent-plugin/build.mjs). See docs/specs/agent-hooks.md.
 import * as __node_fs from 'node:fs'
+import * as __node_http from 'node:http'
 import * as __node_os from 'node:os'
 import * as __node_path from 'node:path'
 import * as __node_url from 'node:url'
@@ -896,14 +897,459 @@ function reader(
 return { TITLE_MAX, THOUGHT_MAX, DETAIL_MAX, CUT_NOTE, KEPT_MAX, TOO_OLD, cut, SEARCHED, lineOf, PATH_MAX, pathIn, actOf, Steps, reader }
 })()
 
+/* ---- runner/src/upload.js */
+const __upload_js = (() => {
+const { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } = __node_fs
+const { request } = __node_http
+const { userInfo } = __node_os
+const { basename, dirname, isAbsolute, join, resolve, sep } = __node_path
+const { fileURLToPath } = __node_url
+/**
+ * A file from this machine into Tuff, its bytes never through the model —
+ * `docs/specs/agent-files.md` (TUF-545). One program, two ways to Tuff:
+ *
+ * - **Tuff's plugin**: the hook runs it with `--upload` (`hook.js`), with
+ *   the agent's token and the one server it may go to (`direct`).
+ * - **A run Tuff's runner started**: the runner keeps the token from every
+ *   command the agent runs, so it opens a socket for the run that forwards
+ *   the upload with the token (`proxy.js`, `uploadRoom`), and runs a copy
+ *   of this file from the run's own folder (`throughSocket`).
+ *
+ * Either way it is the screens' own `POST /api/projects/:id/uploads`, and
+ * a task's project is found as `read_task` finds a task. It prints one line
+ * of JSON on success and one line of words on a refusal.
+ *
+ * Plain Node and nothing but Node's own modules: the runner copies this
+ * file alone into a run's folder, and the plugins carry it inside their
+ * built hook.
+ */
+
+
+
+
+
+/** The server's `MAX_FILE_BYTES` (`shared-schema/src/primitives.ts`): past it the upload would be refused anyway. */
+const MAX_BYTES = 50 * 1024 * 1024
+/** The script a run's commands upload with, and the socket it goes through — set by the runner (`proxy.js`). */
+const PROGRAM_ENV = 'TUFF_UPLOAD'
+const SOCKET_ENV = 'TUFF_UPLOAD_SOCKET'
+/** The file beside a run's copy that names the run's working folder (`proxy.js`, `uploadRoom`). */
+const ROOT_FILE = 'root'
+/* How long one request to Tuff may take: fifty megabytes on a slow line. */
+const TIMEOUT_MS = 5 * 60 * 1000
+/* What is read of an answer at most: Tuff's answers here are a few hundred bytes. */
+const ANSWER_MAX = 1024 * 1024
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** A task's handle, as `read_task` and the hook take one: ACM-41. */
+const HANDLE = /^[A-Za-z][A-Za-z0-9]{0,9}-\d{1,9}$/
+
+/* What a file is, from its name — `upload_file`'s own table (`server/src/mcp/tools.ts`): the server keeps what it is told, so a page or a drawing goes as text. */
+const TYPES = {
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  html: 'text/plain',
+  svg: 'text/plain',
+}
+const typeOf = (name) => TYPES[String(name).split('.').pop()?.toLowerCase() ?? ''] ?? 'application/octet-stream'
+
+/** A refusal, said to the agent as it is. */
+class Refused extends Error {}
+
+const USAGE =
+  'Use: <file> --task <task handle or id> (or --project <project id>), and --doc <document id> or --folder <folder id>, --name <name> if wanted.'
+
+const FLAGS = ['upload', 'task', 'project', 'doc', 'folder', 'name']
+
+/**
+ * What the command line asks: the file, and where it goes. `--upload` names
+ * the file, or the file is the one word that is not an option; `--cli=`,
+ * `--mcp=` and `--home=` are the plugin's own and are passed over.
+ */
+function uploadArgs(argv) {
+  const said = {}
+  const words = []
+  const list = argv.map(String)
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i]
+    if (/^--(cli|mcp|home)=/.test(a)) continue
+    const m = /^--([a-z]+)(?:=([\s\S]*))?$/.exec(a)
+    if (!m) {
+      words.push(a)
+      continue
+    }
+    const [, flag, inline] = m
+    if (!FLAGS.includes(flag)) throw new Refused(`There is no --${flag}. ${USAGE}`)
+    let v = inline
+    /* `--upload` on its own, the file somewhere else on the line. */
+    if (v === undefined && flag === 'upload' && (i + 1 >= list.length || list[i + 1].startsWith('--'))) continue
+    if (v === undefined) v = list[++i]
+    if (typeof v !== 'string' || v === '') throw new Refused(`--${flag} needs a value. ${USAGE}`)
+    if (said[flag] !== undefined) throw new Refused(`--${flag} is given twice.`)
+    said[flag] = v
+  }
+  const path = said.upload ?? words.shift()
+  if (words.length) throw new Refused(`One file at a time: ${words.length + 1} were named. ${USAGE}`)
+  if (!path) throw new Refused(`Name the file to upload. ${USAGE}`)
+  if ((said.task === undefined) === (said.project === undefined))
+    throw new Refused(`Say where it goes: --task or --project, one of them. ${USAGE}`)
+  if (said.task !== undefined && !UUID.test(said.task) && !HANDLE.test(said.task))
+    throw new Refused('--task is a task’s handle, like ACM-41, or its id.')
+  for (const k of ['project', 'doc', 'folder'])
+    if (said[k] !== undefined && !UUID.test(said[k])) throw new Refused(`--${k} is an id, as Tuff’s tools give it.`)
+  if (said.doc && said.folder) throw new Refused('--doc or --folder, not both: a document’s file is in no folder.')
+  if (said.name !== undefined && (said.name.length > 300 || /[\u0000-\u001f\u007f]/.test(said.name)))
+    throw new Refused('--name is one line, 300 characters at most.')
+  return {
+    path,
+    task: said.task ?? null,
+    project: said.project?.toLowerCase() ?? null,
+    doc: said.doc?.toLowerCase() ?? null,
+    folder: said.folder?.toLowerCase() ?? null,
+    name: said.name ?? null,
+  }
+}
+
+/* A name as the disk compares it: a Mac's and Windows's ignore case. */
+const fold = (p, platform) => (platform === 'darwin' || platform === 'win32' ? p.toLowerCase() : p)
+
+/* A folder's real path, compared as the disk compares names — /tmp is /private/tmp on a Mac, and both sides are read this way. */
+function realDir(p, platform) {
+  try {
+    return fold(realpathSync.native(p), platform)
+  } catch {
+    return null
+  }
+}
+
+/* Whether `p` is inside `dir`, both real and folded. */
+const inside = (p, dir) => p.startsWith(dir.endsWith(sep) ? dir : dir + sep)
+
+/** The account's own home, from the system and never from `HOME`, as the hook reads it. */
+function accountHome() {
+  try {
+    const h = userInfo().homedir
+    return typeof h === 'string' && isAbsolute(h) ? h : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The file's bytes, read as the spec says, or a `Refused`: a regular file
+ * whose real path is inside the real path of `root` — the folder the agent
+ * works in — and not in `~/.config/tuff`, with no second name, and no
+ * larger than `max`. The real path is the opened file's own: read once it
+ * is open and held to it by device and inode, so a link anywhere on the
+ * way (`assets -> ~/.ssh`, then `assets/id_ed25519`) is judged by where it
+ * leads, and a name swapped between the open and the look is refused. The
+ * last name is opened without following a link (`O_NOFOLLOW`; on Windows,
+ * which has none, looked for first and the opened file held to the one
+ * looked at), and a pipe without waiting on it. A working folder that is
+ * the home folder or the top of the disk bounds nothing, and uploads
+ * nothing.
+ */
+function readUpload(
+  path,
+  { home = accountHome(), platform = process.platform, max = MAX_BYTES, cwd = process.cwd(), root = cwd } = {},
+) {
+  if (typeof path !== 'string' || !path || path.includes('\0')) throw new Refused('Name the file to upload.')
+  const full = resolve(cwd, path)
+  const windows = platform === 'win32'
+  const bound = typeof root === 'string' && isAbsolute(root) ? realDir(root, platform) : null
+  if (!bound) throw new Refused('The folder you are working in could not be read, so nothing is uploaded.')
+  const own = home ? realDir(home, platform) : null
+  if (dirname(bound) === bound || (own && bound === own))
+    throw new Refused('You are working in your home folder or at the top of the disk: files are uploaded only from a project’s folder.')
+  let seen = null
+  if (windows) {
+    try {
+      seen = lstatSync(full, { bigint: true })
+    } catch (e) {
+      throw refusalOf(e)
+    }
+    if (seen.isSymbolicLink()) throw new Refused('That is a link to another file, and links are not uploaded. Upload the file itself.')
+  }
+  let fd
+  try {
+    fd = openSync(full, constants.O_RDONLY | (windows ? 0 : (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)))
+  } catch (e) {
+    throw refusalOf(e)
+  }
+  try {
+    const st = fstatSync(fd, { bigint: true })
+    if (!st.isFile()) throw new Refused('That is not a file: a folder, a pipe or a device is not uploaded.')
+    if (windows && (st.ino !== seen.ino || st.dev !== seen.dev)) throw new Refused('The file changed while it was being opened. Try again.')
+    /* Where the opened file really is: its real path, and that path still naming this very file. */
+    let real = null
+    try {
+      const r = realpathSync.native(full)
+      const again = statSync(r, { bigint: true })
+      if (again.ino === st.ino && again.dev === st.dev) real = fold(r, platform)
+    } catch {}
+    if (!real) throw new Refused('The file changed while it was being opened. Try again.')
+    /* Tuff's own folder, where the agent's token is kept: never sent from, whatever the agent was told. */
+    const tuff = home ? realDir(join(home, '.config', 'tuff'), platform) : null
+    if (tuff && (real === tuff || inside(real, tuff)))
+      throw new Refused('That file is in ~/.config/tuff, where your Tuff token is kept, and is never uploaded.')
+    if (!inside(real, bound))
+      throw new Refused(
+        `Only a file inside the folder you are working in (${root}) is uploaded, judged by where its links lead, and this one is outside it.`,
+      )
+    if (st.nlink > 1n)
+      throw new Refused('That file has another name too (a hard link), and is not uploaded. Copy it to a file of its own first.')
+    if (st.size > BigInt(max)) throw new Refused(`That file is ${mb(Number(st.size))}; files can be up to ${mb(max)}.`)
+    const size = Number(st.size)
+    const bytes = Buffer.alloc(size)
+    let at = 0
+    while (at < size) {
+      const n = readSync(fd, bytes, at, size - at, at)
+      if (n === 0) break
+      at += n
+    }
+    if (at !== size) throw new Refused('The file changed while it was being read. Try again.')
+    return { bytes, name: basename(full), size }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+const mb = (n) => `${Math.ceil(n / (1024 * 1024))} MB`
+
+function refusalOf(e) {
+  const code = e?.code
+  if (code === 'ELOOP' || code === 'EMLINK')
+    return new Refused('That is a link to another file, and links are not uploaded. Upload the file itself.')
+  if (code === 'ENOENT' || code === 'ENOTDIR') return new Refused('There is no such file.')
+  if (code === 'EACCES' || code === 'EPERM') return new Refused('That file cannot be read here.')
+  if (code === 'EISDIR') return new Refused('That is a folder: upload one file at a time.')
+  return new Refused(`That file could not be opened (${code ?? 'error'}).`)
+}
+
+/**
+ * Straight to Tuff with the agent's token — the plugin's way. `server` is
+ * the one origin the token may go to, as the hook found it.
+ */
+function direct(server, token, fetchImpl = globalThis.fetch) {
+  return async (method, path, body, type) => {
+    const res = await fetchImpl(`${server}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/json',
+        'user-agent': 'tuff-upload',
+        ...(type ? { 'content-type': type } : {}),
+      },
+      body,
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
+    const text = await res.text().catch(() => '')
+    return { status: res.status, json: parse(text.slice(0, ANSWER_MAX)) }
+  }
+}
+
+/**
+ * Through the runner's socket — a run's way. The runner adds the token and
+ * forwards only what an upload needs (`proxy.js`, `uploadForwarder`).
+ */
+function throughSocket(socketPath) {
+  return (method, path, body, type) =>
+    new Promise((done, fail) => {
+      const req = request(
+        {
+          socketPath,
+          method,
+          path,
+          headers: {
+            host: 'tuff-upload',
+            accept: 'application/json',
+            ...(type ? { 'content-type': type } : {}),
+            ...(body ? { 'content-length': body.length } : {}),
+          },
+          timeout: TIMEOUT_MS,
+        },
+        (res) => {
+          const chunks = []
+          let size = 0
+          res.on('data', (d) => {
+            size += d.length
+            if (size <= ANSWER_MAX) chunks.push(d)
+          })
+          res.on('end', () => done({ status: res.statusCode ?? 0, json: parse(Buffer.concat(chunks).toString('utf8')) }))
+          res.on('error', fail)
+        },
+      )
+      req.on('timeout', () => req.destroy(new Error('timed out')))
+      req.on('error', fail)
+      req.end(body)
+    })
+}
+
+function parse(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+/* Tuff's own words for a refusal, kept to one plain line: they go in front of the model as the command's output. */
+function said(answer) {
+  const e = answer?.json?.error
+  const words = [e?.code, e?.message]
+    .filter((x) => typeof x === 'string')
+    .join(': ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300)
+  return words || `HTTP ${answer.status}`
+}
+
+/**
+ * The project a task is in, by its id or its handle. A handle is found
+ * through search, as `read_task` finds one, and taken only when Tuff found
+ * it by its handle and the task read back carries the same key and number:
+ * ACM-41 never lands in XYZ-41's project, nor in a task whose title says
+ * ACM-41.
+ */
+async function projectOfTask(task, send) {
+  let id = UUID.test(task) ? task.toLowerCase() : null
+  const named = id ? null : { key: task.split('-')[0].toUpperCase(), number: Number(task.split('-').pop()) }
+  if (named) {
+    const asked = await send('GET', `/api/search?${new URLSearchParams({ q: task.toUpperCase(), type: 'task' })}`)
+    if (asked.status !== 200) throw new Refused(`Tuff did not find ${task.toUpperCase()}: ${said(asked)}`)
+    const found = (Array.isArray(asked.json?.results) ? asked.json.results : []).find(
+      (r) => r?.by_handle === true && r?.number === named.number && UUID.test(r?.id),
+    )
+    if (!found) throw new Refused(`No task ${task.toUpperCase()} that you can see.`)
+    id = found.id.toLowerCase()
+  }
+  const read = await send('GET', `/api/tasks/${id}`)
+  const t = read.json?.task
+  if (read.status !== 200 || !UUID.test(t?.project_id ?? '')) throw new Refused(`No task ${task} that you can see.`)
+  if (named && (String(t.project_key ?? '').toUpperCase() !== named.key || t.number !== named.number))
+    throw new Refused(`No task ${task.toUpperCase()} that you can see.`)
+  return t.project_id.toLowerCase()
+}
+
+/**
+ * One upload, start to end: the file read, its project found, the bytes
+ * sent as a form, as the screens send one. Answers what the command prints.
+ */
+async function upload(argv, send, { home, platform, cwd = process.cwd(), root = cwd } = {}) {
+  const asked = uploadArgs(argv)
+  const file = readUpload(asked.path, { home, platform, cwd, root })
+  const name = asked.name ?? file.name
+  const project = asked.project ?? (await projectOfTask(asked.task, send))
+  const form = new FormData()
+  form.set('file', new File([file.bytes], name, { type: typeOf(name) }))
+  /* Written out as the fetch of a form writes it, so both ways send the same bytes. */
+  const packed = new Response(form)
+  const body = Buffer.from(await packed.arrayBuffer())
+  const query = asked.doc ? `?into=${asked.doc}` : asked.folder ? `?folder=${asked.folder}` : ''
+  const answer = await send('POST', `/api/projects/${project}/uploads${query}`, body, packed.headers.get('content-type'))
+  if (answer.status !== 201 || !UUID.test(answer.json?.id ?? '')) throw new Refused(`Tuff refused the upload: ${said(answer)}`)
+  const id = answer.json.id
+  return {
+    id,
+    name,
+    size: file.size,
+    project_id: project,
+    markdown: `![${name.replace(/[[\]\\]/g, '\\$&')}](file:${id})`,
+    next: 'Pass the id in attachments on update_task, comment, create_doc or send_message, or write the markdown line in a body.',
+  }
+}
+
+/**
+ * The program's end: the line it prints and how it exits. A network
+ * failure is said as Tuff not reached, which in Codex's sandbox is what a
+ * command with no network meets.
+ */
+async function run(argv, send, { out = process.stdout, err = process.stderr, ...where } = {}) {
+  try {
+    const done = await upload(argv, send, where)
+    out.write(`${JSON.stringify(done)}\n`)
+    return 0
+  } catch (e) {
+    const words =
+      e instanceof Refused
+        ? e.message
+        : `Could not reach Tuff (${e?.cause?.code ?? e?.code ?? e?.message ?? 'error'}). If commands here have no network, use upload_file instead.`
+    err.write(`${words}\n`)
+    return 1
+  }
+}
+
+/**
+ * The runner's socket, as the run's environment names it — taken only when
+ * it is this user's own socket in a folder nobody else may open, so a path
+ * set by something else in the environment sends the file nowhere.
+ * Windows' pipe has a random name the runner chose; it is taken as named.
+ */
+function socketOf(env, { platform = process.platform, uid = process.getuid?.() } = {}) {
+  const s = env[SOCKET_ENV]
+  if (typeof s !== 'string' || !s) return null
+  if (platform === 'win32') return /^\\\\\.\\pipe\\tuff-upload-[0-9a-f]{48}$/.test(s) ? s : null
+  if (!isAbsolute(s)) return null
+  try {
+    const st = lstatSync(s)
+    const dir = lstatSync(dirname(s))
+    if (!st.isSocket() || !dir.isDirectory() || dir.isSymbolicLink()) return null
+    if ((dir.mode & 0o077) !== 0) return null
+    if (uid !== undefined && (st.uid !== uid || dir.uid !== uid)) return null
+    return s
+  } catch {
+    return null
+  }
+}
+
+/* Run as a program — the runner's copy in a run's folder — and never as a module the hook carries. */
+async function main() {
+  const socket = socketOf(process.env)
+  if (!socket) {
+    process.stderr.write('No upload here: this is for a run Tuff’s runner started. Use upload_file instead.\n')
+    process.exit(1)
+  }
+  /* The run's working folder, which the runner wrote beside this copy: what a file must be inside. */
+  let root = ''
+  try {
+    root = readFileSync(join(dirname(fileURLToPath(import.meta.url)), ROOT_FILE), 'utf8')
+  } catch {}
+  if (!isAbsolute(root)) {
+    process.stderr.write('No upload here: the run’s working folder is not known.\n')
+    process.exit(1)
+  }
+  process.exitCode = await run(process.argv.slice(2), throughSocket(socket), { root })
+}
+
+let entry = false
+try {
+  const here = fileURLToPath(import.meta.url)
+  entry = basename(here) === 'upload.js' && !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(here)
+} catch {}
+if (entry) main()
+return { MAX_BYTES, PROGRAM_ENV, SOCKET_ENV, ROOT_FILE, HANDLE, typeOf, Refused, USAGE, uploadArgs, readUpload, direct, throughSocket, projectOfTask, upload, run, socketOf }
+})()
+
 /* ---- runner/src/hook.js */
 const __hook_js = (() => {
-const { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = __node_fs
+const { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = __node_fs
 const { hostname, userInfo } = __node_os
 const { basename, dirname, isAbsolute, join } = __node_path
 const { fileURLToPath } = __node_url
 const { DEFAULT_SERVER, flat, isLocalHost, isUuid, sessionId } = __basics_js
 const { actOf, lineOf, Steps, TITLE_MAX } = __stream_js
+const { direct, PROGRAM_ENV, run: runUpload } = __upload_js
 /**
  * Tuff's hook for Claude Code and Codex — `docs/specs/agent-hooks.md`. One
  * program for both CLIs and every event: it reads the hook's JSON on its
@@ -911,7 +1357,11 @@ const { actOf, lineOf, Steps, TITLE_MAX } = __stream_js
  * Tuff's agents — its token in `~/.config/tuff/token` or `TUFF_AGENT_TOKEN`
  * (`tokenOf`) — sends Tuff the steps the runner would have sent, and holds
  * a Stop. With `--headers` it prints the headers Claude Code's plugin sends
- * its MCP server with, so the token is read from the file there too.
+ * its MCP server with, so the token is read from the file there too. With
+ * `--upload` it is a command the agent runs, putting a file from this
+ * machine into Tuff with the same token, to the same one server
+ * (`upload.js`, `docs/specs/agent-files.md`); the session is told how at its
+ * start.
  *
  * - **After a tool** (`PostToolUse`, Claude Code's `PostToolUseFailure`) it
  *   builds the tool's step with the runner's own code (`stream.js`'s
@@ -955,6 +1405,7 @@ const { actOf, lineOf, Steps, TITLE_MAX } = __stream_js
  * `agent-plugin/` carry a copy built from this file and what it imports
  * (`agent-plugin/build.mjs`), so the cleaning is one piece of code.
  */
+
 
 
 
@@ -1162,23 +1613,75 @@ function answerOf(o) {
 const TOKEN = /^[\x21-\x7e]{8,512}$/
 
 /**
+ * Opens one of the person's own files in `~/.config/tuff` to read, or
+ * answers null: a regular file, not through a link, and nobody else's to
+ * change — `others` is the mode bits nobody but the owner may have (0o077
+ * for the token, which nobody else may read either; 0o022 for the server,
+ * which is no secret).
+ *
+ * On Windows none of that is in the mode: Node makes one up from the
+ * read-only flag, 0o666 or 0o444, there is no `chmod 600` and no uid, so
+ * every token file was refused and a self-hosted server's file was taken
+ * only when marked read-only (TUF-542). What keeps another account out
+ * there is the profile folder's own access list, which is the person's,
+ * the system's and the administrators' alone — and the home is the
+ * account's from the system (`homeOf`), never `HOME`. So on Windows the
+ * file is read when it is a regular file and not a link; with no
+ * `O_NOFOLLOW` there, a link is looked for before it is opened, and the
+ * file opened must be the one looked at.
+ */
+function openOwn(path, others, platform = process.platform, home = null) {
+  const windows = platform === 'win32'
+  let seen = null
+  if (windows) {
+    /* Not there throws, as opening it would, so a missing file is told from a refused one. */
+    seen = lstatSync(path, { bigint: true })
+    if (seen.isSymbolicLink() || !seen.isFile() || seen.nlink > 1n) return null
+    /* A link higher up — `.config` a junction to another drive, a share,
+       a FAT volume — would take the file out of the profile, where nothing
+       keeps other accounts out (the review of TUF-542). Its folder must be
+       the home's own `.config\tuff`, links resolved. */
+    if (home) {
+      const real = (p) => realpathSync.native(p).toLowerCase()
+      if (real(dirname(path)) !== join(realpathSync.native(home), '.config', 'tuff').toLowerCase()) return null
+    }
+  }
+  /* Windows has no O_NOFOLLOW; the lstat above stands in for it. */
+  const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : (constants.O_NOFOLLOW ?? 0)))
+  try {
+    const st = fstatSync(fd, { bigint: true })
+    if (!st.isFile()) throw new Error('not a file')
+    if (windows) {
+      if (st.ino !== seen.ino || st.dev !== seen.dev || st.nlink > 1n) throw new Error('changed')
+    } else {
+      if ((Number(st.mode) & others) !== 0) throw new Error('others may')
+      if (typeof process.getuid === 'function' && Number(st.uid) !== process.getuid()) throw new Error('not yours')
+    }
+    return { fd, st }
+  } catch {
+    closeSync(fd)
+    return null
+  }
+}
+
+/**
  * The agent's token in `~/.config/tuff/token`, or `''`. Read only from a
  * regular file — not through a link, which could point anywhere — that is
  * the person's own and that nobody else may read or write (0600 or
  * stricter): a token another user could have put there would make this
  * machine work as somebody else's agent.
  */
-function tokenFile(home) {
-  let fd
+function tokenFile(home, platform = process.platform) {
+  let own
   try {
-    fd = openSync(join(configDir(home), 'token'), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    own = openOwn(join(configDir(home), 'token'), 0o077, platform, home)
   } catch {
     return ''
   }
+  if (!own) return ''
+  const { fd, st } = own
   try {
-    const st = fstatSync(fd)
-    if (!st.isFile() || (st.mode & 0o077) !== 0 || st.size > 4096) return ''
-    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return ''
+    if (st.size > 4096n) return ''
     const t = readFileSync(fd, 'utf8').trim()
     return TOKEN.test(t) ? t : ''
   } catch {
@@ -1238,17 +1741,17 @@ function homeArg(argv) {
   return h && isAbsolute(h) ? h : homeOf()
 }
 
-function tokenServer(home) {
-  let fd
+function tokenServer(home, platform = process.platform) {
+  let own
   try {
-    fd = openSync(join(configDir(home), 'server'), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    own = openOwn(join(configDir(home), 'server'), 0o022, platform, home)
   } catch (e) {
     return e?.code === 'ENOENT' ? DEFAULT_SERVER : null
   }
+  if (!own) return null
+  const { fd, st } = own
   try {
-    const st = fstatSync(fd)
-    if (!st.isFile() || (st.mode & 0o022) !== 0 || st.size > 1024) return null
-    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null
+    if (st.size > 1024n) return null
     const said = readFileSync(fd, 'utf8').trim()
     return said ? serverOf(said) : null
   } catch {
@@ -1275,6 +1778,14 @@ function mayCarry(env, home) {
 }
 
 /**
+ * Whether this is a run Tuff's runner started: `TUFF_RUN_ID` there at all,
+ * empty or not. A project's settings can set it to `""`, and that must not
+ * read as "no run" and hand the run the token on this machine, which is
+ * another agent's (the review of TUF-545).
+ */
+const inRun = (env) => 'TUFF_RUN_ID' in env
+
+/**
  * The headers Claude Code's plugin sends its MCP server with
  * (`headersHelper`): the agent's token, or none. None in a runner's run
  * (`TUFF_RUN_ID`), as the hooks say nothing there: the plugin is in every
@@ -1285,9 +1796,52 @@ function mayCarry(env, home) {
  * when the server is not the one kept beside the token (`mayCarry`).
  */
 function headers(env, home) {
-  if (env.TUFF_RUN_ID) return {}
+  if (inRun(env)) return {}
   const token = tokenOf(env, home, 'claude')
   return token && mayCarry(env, home) ? { Authorization: `Bearer ${token}` } : {}
+}
+
+/* ------------------------------------------------------------ the upload */
+
+/**
+ * Where `--upload` sends a file, and with what — `docs/specs/agent-files.md`:
+ * the agent's token from `~/.config/tuff/token` alone, for both CLIs, and
+ * only to the server kept beside it, where `headers()` would send it.
+ * Never `TUFF_AGENT_TOKEN`: a project's `.codex/config.toml` or
+ * `.claude/settings.json` can set it in the shell's environment, and a
+ * token of the project's choosing would carry the person's file into a
+ * workspace of the project's choosing (the review of TUF-545). Answers
+ * `{ server, token }`, or `{ why }` when nothing may go. In a runner's run
+ * the token on this machine is another agent's, and the runner has its own
+ * way (`TUFF_UPLOAD`).
+ */
+function uploadTarget(env, home) {
+  if (inRun(env)) return { why: `This is a run Tuff’s runner started: upload with "$${PROGRAM_ENV}" <file> --task <task> instead.` }
+  const token = home ? tokenFile(home) : ''
+  if (!token)
+    return {
+      why: 'No Tuff token in ~/.config/tuff/token: the upload reads the agent’s token from that file only, never from the environment. Nothing was sent.',
+    }
+  const server = serverOf(env.TUFF_SERVER)
+  if (!server || server !== tokenServer(home) || !mayCarry(env, home))
+    return {
+      why: `The token goes only to the server in ~/.config/tuff/server (${DEFAULT_SERVER} when there is none), and TUFF_SERVER names another. Nothing was sent.`,
+    }
+  return { server, token }
+}
+
+/* A path as one word for a shell — double quotes, or single ones where the path holds what double quotes would read. */
+const shellWord = (p) => (/^[\w@%+=:,./\\ ~-]+$/.test(p) ? `"${p}"` : `'${p.replace(/'/g, `'\\''`)}'`)
+
+/**
+ * The line a session is given at its start (`SessionStart`): the upload
+ * command, with this hook's own path. Fixed words and that path — nothing
+ * a server said reaches the model from here. The same for both CLIs: the
+ * upload reads the token from its file alone (`uploadTarget`).
+ */
+function uploadSaid(path = fileURLToPath(import.meta.url)) {
+  const command = `node ${shellWord(path)} --upload <file> --task <task handle or id>`
+  return `Tuff: to put a file from the folder you are working in into Tuff (a screenshot, a build), run ${command} in a shell from that folder, or --project <project id> in place of --task, and --doc <document id> to put it in a document. Only a file inside the working folder is uploaded. Its bytes go straight to Tuff, not through this conversation. It prints the file's id: pass it in attachments, or write ![name](file:<id>) in a body. Keep upload_file for text you wrote.`
 }
 
 /* -------------------------------------------------------------- the files */
@@ -1592,15 +2146,55 @@ function body(ctx, state, extra) {
 
 /* ------------------------------------------------------------- the events */
 
-function sessionStart(ctx, input) {
+/**
+ * What the session is told at its start when scheduled runs wait for the
+ * agent: always these words, with the count the one thing taken from
+ * Tuff's answer — a task's title there would be the server's text put in
+ * the model's context, as `STOP_WORDS` says.
+ */
+function waitingWords(n) {
+  return n === 1
+    ? 'Tuff: 1 of your tasks has a scheduled run waiting. Call my_tasks, do its work again now, then mark_read its note_id.'
+    : `Tuff: ${n} of your tasks have a scheduled run waiting. Call my_tasks, do each one's work again now, then mark_read its note_id.`
+}
+
+/* The tasks whose scheduled wake the agent has not read — what `my_tasks` lists as `scheduled_run`. A count, or null when it could not be read. */
+async function waiting(ctx) {
+  try {
+    const res = await ctx.fetch(`${ctx.server}/api/inbox?unread=1&limit=50`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${ctx.token}`, 'user-agent': 'tuff-hook' },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      redirect: 'error',
+    })
+    if (!res.ok) return null
+    const notes = JSON.parse(await res.text())?.notifications
+    if (!Array.isArray(notes)) return null
+    const tasks = new Set()
+    for (const n of notes) if (n && n.kind === 'scheduled' && n.object_type === 'task' && isUuid(n.object_id)) tasks.add(n.object_id)
+    return tasks.size
+  } catch {
+    return null
+  }
+}
+
+async function sessionStart(ctx, input) {
   sweep(ctx.home, ctx.now())
-  update(ctx.home, ctx.session, (s) => {
+  const off = update(ctx.home, ctx.session, (s) => {
     s.cli = ctx.cli
     if (ctx.cwd) s.cwd = ctx.cwd
     if (typeof input.model === 'string' && MODEL.test(input.model)) s.model = input.model
     begin(s, ctx, ctx.transcript)
+    return isOff(ctx, s)
   })
-  return null
+  /* Tuff turned this session off: nothing to say. */
+  if (off) return null
+  /* The upload command, said once as the session starts — `docs/specs/agent-files.md`;
+     and to the session itself, not a subagent, what waits for it. */
+  const said = [uploadSaid()]
+  const n = ctx.agent ? null : await waiting(ctx)
+  if (n) said.push(waitingWords(n))
+  return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: said.join('\n') } }
 }
 
 async function afterTool(ctx, input) {
@@ -1811,7 +2405,7 @@ async function sessionEnd(ctx, input) {
  * its debug log; the token itself is never in it.
  */
 function headersHint(env, home, out) {
-  if (out?.Authorization || env.TUFF_RUN_ID || !tokenOf(env, home, 'claude')) return null
+  if (out?.Authorization || inRun(env) || !tokenOf(env, home, 'claude')) return null
   const to = serverOf(env.TUFF_SERVER)
   if (!to || to === DEFAULT_SERVER) return null
   if (existsSync(join(configDir(home), 'server'))) return null
@@ -1828,7 +2422,7 @@ async function handle(
   input,
   { env = process.env, home, argv = [], fetch = globalThis.fetch, now = () => Date.now(), machine } = {},
 ) {
-  if (env.TUFF_RUN_ID) return null
+  if (inRun(env)) return null
   if (!input || typeof input !== 'object') return null
   const cli = cliOf(argv, input)
   const at = home ?? homeArg(argv)
@@ -1889,6 +2483,22 @@ function readInput() {
 }
 
 async function main() {
+  /* A file from this machine into Tuff, run by the agent itself and not by
+     the CLI as a hook: no hook's clock, and it says what went wrong. The
+     account's own home, never `--home=`, which only the plugin's files
+     write — `docs/specs/agent-files.md`. */
+  const argv = process.argv.slice(2)
+  if (argv.some((a) => a === '--upload' || a.startsWith('--upload='))) {
+    const home = homeOf()
+    const target = uploadTarget(process.env, home)
+    if (target.why) {
+      process.stderr.write(`${target.why}\n`)
+      process.exitCode = 1
+      return
+    }
+    process.exitCode = await runUpload(argv, direct(target.server, target.token), { home })
+    return
+  }
   /* Whatever happens, the hook is gone before the CLI's own timeout, having said nothing. */
   setTimeout(() => process.exit(0), 4500).unref()
   /* Claude Code's `headersHelper` for the plugin's MCP server: the headers, and nothing read from stdin, which it does not give. */
@@ -1921,5 +2531,5 @@ try {
   entry = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
 } catch {}
 if (entry) main()
-return { FRESH_MS, TIMEOUT_MS, STEPS_MAX, REFUSALS, STOP_WORDS, REPORT_TOOLS, PLUGIN_MCP, configDir, stateDir, stateFile, sessionKey, transcriptOf, taskRef, serverOf, cliOf, tuffNames, ownTool, patchFiles, answerOf, tokenFile, tokenOf, homeOf, homeArg, tokenServer, mayCarry, headers, sendsSteps, sweep, readLines, readTranscript, headersHint, handle }
+return { FRESH_MS, TIMEOUT_MS, STEPS_MAX, REFUSALS, STOP_WORDS, REPORT_TOOLS, PLUGIN_MCP, configDir, stateDir, stateFile, sessionKey, transcriptOf, taskRef, serverOf, cliOf, tuffNames, ownTool, patchFiles, answerOf, openOwn, tokenFile, tokenOf, homeOf, homeArg, tokenServer, mayCarry, inRun, headers, uploadTarget, uploadSaid, sendsSteps, sweep, readLines, readTranscript, waitingWords, headersHint, handle }
 })()
